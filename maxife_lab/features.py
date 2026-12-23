@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from maxife_lab.config import (
+    ProgressReporter,
     detect_gpu_profile,
     ensure_dir,
     read_jsonl,
@@ -242,6 +243,7 @@ def _extract_chunk(
     mid_proj_matrix: Optional[Any],
     hidden_size: int,
     out_dim: int,
+    progress: Optional[ProgressReporter] = None,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Optional[int]]:
     import numpy as np  # type: ignore
     import torch  # type: ignore
@@ -269,6 +271,9 @@ def _extract_chunk(
             token_length_out[local_idx] = int(rec.get("est_tokens", 0))
             continue
         tokenized_items.append((local_idx, ex))
+
+    if progress is not None and len(tokenized_items) < n:
+        progress.update(n - len(tokenized_items))
 
     # Sort valid items in chunk by length to minimize padding waste in forward passes
     tokenized_items.sort(key=lambda pair: len(pair[1]["input_ids"]))
@@ -354,6 +359,8 @@ def _extract_chunk(
                     valid_mask_out[local_idx] = True
 
             del outputs, hidden_states, logits, shift_logits
+            if progress is not None:
+                progress.update(len(batch), refresh=True)
 
     arrays: Dict[str, Any] = {
         "last_hidden": last_hidden_out,
@@ -470,7 +477,8 @@ def extract_features(
         raise ValueError(f"Candidate pool is empty: {pool_path}")
 
     gpu_profile = detect_gpu_profile()
-    resolved_batch_size = batch_size if batch_size is not None else max(1, gpu_profile["recommended_gen_batch_size"] // 2)
+    # Full-sequence logits and hidden states need more memory than autoregressive decoding.
+    resolved_batch_size = batch_size if batch_size is not None else gpu_profile["recommended_feature_batch_size"]
 
     chunks = plan_chunks(len(records), checkpoint_every)
     pending_chunks: List[Tuple[int, int]] = []
@@ -511,24 +519,27 @@ def extract_features(
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
 
-        for start, end in pending_chunks:
-            arrays, meta_rows, resolved_mid_idx = _extract_chunk(
-                chunk_records=records[start:end],
-                chunk_start=start,
-                model=model,
-                tokenizer=tokenizer,
-                max_length=max_length,
-                batch_size=resolved_batch_size,
-                save_mid_layer=save_mid_layer,
-                mid_layer_idx=resolved_mid_idx,
-                proj_matrix=proj_matrix,
-                mid_proj_matrix=mid_proj_matrix,
-                hidden_size=hidden_size,
-                out_dim=out_dim,
-            )
-            npz_path, meta_path = chunk_paths(ckpt_dir, start, end)
-            _atomic_save_npz(npz_path, arrays)
-            _atomic_write_jsonl(meta_path, meta_rows)
+        pending_count = sum(end - start for start, end in pending_chunks)
+        with ProgressReporter(pending_count, "[features]", "samples") as progress:
+            for start, end in pending_chunks:
+                arrays, meta_rows, resolved_mid_idx = _extract_chunk(
+                    chunk_records=records[start:end],
+                    chunk_start=start,
+                    model=model,
+                    tokenizer=tokenizer,
+                    max_length=max_length,
+                    batch_size=resolved_batch_size,
+                    save_mid_layer=save_mid_layer,
+                    mid_layer_idx=resolved_mid_idx,
+                    proj_matrix=proj_matrix,
+                    mid_proj_matrix=mid_proj_matrix,
+                    hidden_size=hidden_size,
+                    out_dim=out_dim,
+                    progress=progress,
+                )
+                npz_path, meta_path = chunk_paths(ckpt_dir, start, end)
+                _atomic_save_npz(npz_path, arrays)
+                _atomic_write_jsonl(meta_path, meta_rows)
 
         if torch.cuda.is_available():
             peak_vram_mb = round(torch.cuda.max_memory_allocated() / (1024 ** 2), 2)

@@ -50,7 +50,11 @@ Colab Pro+ 按运行时类型消耗 Compute Units（CU）。**最省 CU 的黄�
 
 1. **Stage 1：基线复现与弱项诊断**
    - 运行 `generate` + `maxife_bridge`（`--judge-mode rule_only`）。
-   - 预计耗时（`Qwen2.5-3B-Instruct`）：`mvp6` 约 **4–8 分钟（L4）** / **2–4 分钟（A100）**；`all_mono`（23 语言）约 **20–35 分钟（L4）** / **10–18 分钟（A100）**。
+   - Cell 1 的 `run_streaming` 实时转发安装、生成、特征、训练和评测日志。生成每批写入 Drive 后显示该语言剩余任务的完成数、prompts/s、tok/s 和 ETA。特征提取与评审也显示速率和 ETA。
+   - Cell 3 默认 `PROMPT_FILTER = "has_rule"`。每语 795 题中有 555 题含规则约束，跳过 240 道纯模型题减少约 **30%** 的生成量。对相同回复，`rule_only` 分数完全一致，统计中的总题数和跳过数会变化。实际节省时间取决于回复长度。
+   - Stage 1 和 Stage 4 共用 `MAX_NEW_TOKENS = 768`。长回复可改回 `1024`。将 `MAX_SAMPLES` 设为 `100` 可先试跑每语 100 题，结果存入单独的 `smoke_<语言套件>_100/`。恢复 `None` 后重跑 Cell 3 即可切回完整实验。
+   - 默认 HF 按提示长度升序分批以减少左填充，可用 `--no-sort-by-length` 关闭。优先使用 SDPA，不支持时回退到模型默认实现。T4、L4、A100 默认生成批量分别为 8、32、64。
+   - 可在 Cell 2 设 `INSTALL_VLLM = True` 尝试提高吞吐量。安装或导入失败会提示并回退到 HF。vLLM 默认每次提交并落盘 128 条（`--vllm-chunk-size`），独立于 HF 的 `--batch-size`。LoRA 推理会自动合并适配器，需要额外的主机内存和临时磁盘空间。
 2. **Stage 2：构建候选池与一次性冻结特征提取**
    - 运行 `data_pool` 生成 `candidate_pool.jsonl`（默认 ~4,000–8,000 条多语言+约束混合样本）。
    - 运行 `features` 提取冻结基座最后一层表征与条件 NLL/熵，缓存到 Drive（**只需跑一次，后续所有选样实验直接复用！**）。
@@ -93,7 +97,7 @@ Colab Pro+ 长时间挂机或空闲仍可能断开。本套件所有重计算步
    - 确认开启了梯度检查点（`train_lora.py` 默认开启 `--gradient-checkpointing`）。
    - 将 `--max-length` 从 `1536` 降至 `1024`，或显式传入 `--batch-size 1 --grad-accum 32`。
    - 在 T4 (16GB) 或 7B 模型上务必启用 `--use-4bit`。
-   - 推理阶段如 OOM，调小 `generate` 的 `--batch-size`（如从 16 降至 8）。
+   - HF 生成遇到 CUDA OOM 会清理缓存、减半批量并从失败处重试。若单条仍超出显存，请缩短 `MAX_NEW_TOKENS` 或启用 `USE_4BIT`。特征提取单独设置批量。
 2. **Hugging Face 下载慢或重复下载**
    - Notebook Cell 1 会将 `HF_HOME` 指向本地高速 SSD（`/content/hf_cache`）避免 Drive I/O 瓶颈；若希望跨重连复用模型权重且 Drive 空间充足（>20GB），可将 `HF_HOME` 改为 `$DRIVE_WORK_DIR/hf_cache`。
    - 访问受限模型时，在 Colab 左侧「钥匙（Secrets）」面板添加 `HF_TOKEN`，不要把 Token 明文写入代码单元或日志！
@@ -102,4 +106,4 @@ Colab Pro+ 长时间挂机或空闲仍可能断开。本套件所有重计算步
 4. **`transformers` / `peft` 版本报错（如 `evaluation_strategy` 或 `tokenizer` 参数变更）**
    - `requirements_colab.txt` 已锁定 `transformers>=4.46.0,<5.0.0`，同时 `train_lora.py` 内置了基于 `inspect.signature` 的 `filter_kwargs_for_callable()`，会自动适配新旧参数名（`eval_strategy` ↔ `evaluation_strategy`、`processing_class` ↔ `tokenizer`、`dtype` ↔ `torch_dtype`）。
 5. **可选 Stage 6：零 API 成本跑全 47 类评测**
-   - Stage 1–5 默认使用 `rule_only` 零成本评测 7 大类可验证规则约束；需要论文级完整 11 大类 / 47 子类结果时，可运行 Notebook **Cell 8**，使用 `--judge-mode local_judge --judge-model Qwen/Qwen2.5-7B-Instruct` 在 Colab GPU 上完成开源 LLM-as-a-Judge 评测，无需支付 OpenAI API 费用。
+   - 在 **Cell 8** 指定 `TARGET_RUN_NAME` 并设 `RUN_LOCAL_JUDGE = True`。先复用基座或目标 LoRA 适配器，以 `--prompt-filter all` 按 key 续跑补齐每语 795 题（通常还需 240 题，即使试跑也会取消题数上限）。随后用 `Qwen/Qwen2.5-7B-Instruct` 在 Colab GPU 上完成 11 大类 / 47 子类本地评审，无需支付 OpenAI API 费用。

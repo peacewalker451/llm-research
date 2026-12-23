@@ -201,6 +201,10 @@ def _build_synthetic_multilingual_pool(seed: int = 123) -> tuple[List[Dict[str, 
     return records, features
 
 
+@unittest.skipUnless(
+    (MAXIFE_INPUT_DIR / "english.jsonl").is_file() and (MAXIFE_INPUT_DIR / "chinese.jsonl").is_file(),
+    "Requires cloned third_party/MaXIFE",
+)
 class TestLeakageFilter(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:

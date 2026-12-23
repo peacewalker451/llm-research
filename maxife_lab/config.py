@@ -11,6 +11,8 @@ import json
 import os
 import random
 import re
+import sys
+import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
@@ -118,6 +120,59 @@ MODEL_CATEGORIES: Tuple[str, ...] = (
 )
 ALL_11_CATEGORIES: Tuple[str, ...] = RULE_CATEGORIES + MODEL_CATEGORIES
 MODEL_PREFIXES: Tuple[str, ...] = tuple(f"{c}:" for c in MODEL_CATEGORIES)
+
+
+class ProgressReporter:
+    """Stream progress to stdout, with a dependency-free fallback for CLI runs."""
+
+    def __init__(self, total: int, desc: str, unit: str = "prompts") -> None:
+        self.total = total
+        self.desc = desc
+        self.unit = unit
+        self.done = 0
+        self.tokens = 0
+        try:
+            from tqdm import tqdm  # type: ignore
+        except ImportError:
+            self._bar = None
+        else:
+            self._bar = tqdm(
+                total=total, desc=f"{desc} 0/{total}", unit=unit, mininterval=1.0,
+                dynamic_ncols=False, file=sys.stdout, disable=False,
+                bar_format="{desc} |{bar:12}|",
+            )
+        self._start = self._last_print = time.perf_counter()
+
+    def update(self, count: int = 1, *, tokens: Optional[int] = None, refresh: bool = False) -> None:
+        """Count completed items. Force a refresh after expensive batches."""
+        self.done += count
+        self.tokens += tokens or 0
+        now = time.perf_counter()
+        if self._bar is None and not refresh and self.done < self.total and now - self._last_print < 1.0:
+            return
+        elapsed = max(now - self._start, 1e-6)
+        rate = self.done / elapsed
+        remaining = round((self.total - self.done) / rate) if rate else 0
+        minutes, seconds = divmod(remaining, 60)
+        token_rate = f" | {self.tokens / elapsed:.1f} tok/s" if tokens is not None else ""
+        status = (
+            f"{self.desc} {self.done}/{self.total} | {rate:.2f} {self.unit}/s{token_rate}"
+            f" | ETA {minutes:02d}:{seconds:02d}"
+        )
+        if self._bar is not None:
+            self._bar.set_description_str(status, refresh=False)
+            if not self._bar.update(count) and refresh:
+                self._bar.refresh()
+        else:
+            print(status, flush=True)
+            self._last_print = now
+
+    def __enter__(self) -> ProgressReporter:
+        return self
+
+    def __exit__(self, *exc_info: Any) -> None:
+        if self._bar is not None:
+            self._bar.close()
 
 
 def resolve_language_list(languages: Sequence[str]) -> List[str]:
@@ -242,6 +297,7 @@ def detect_gpu_profile() -> Dict[str, Any]:
         "recommended_dtype": "float32",
         "recommended_use_4bit": False,
         "recommended_gen_batch_size": 4,
+        "recommended_feature_batch_size": 2,
         "recommended_train_batch_size": 1,
         "recommended_grad_accum": 16,
     }
@@ -267,7 +323,8 @@ def detect_gpu_profile() -> Dict[str, Any]:
             profile.update(
                 {
                     "recommended_use_4bit": False,
-                    "recommended_gen_batch_size": 32,
+                    "recommended_gen_batch_size": 64,
+                    "recommended_feature_batch_size": 16,
                     "recommended_train_batch_size": 4,
                     "recommended_grad_accum": 8,
                 }
@@ -276,7 +333,8 @@ def detect_gpu_profile() -> Dict[str, Any]:
             profile.update(
                 {
                     "recommended_use_4bit": False,
-                    "recommended_gen_batch_size": 16,
+                    "recommended_gen_batch_size": 32,
+                    "recommended_feature_batch_size": 8,
                     "recommended_train_batch_size": 2,
                     "recommended_grad_accum": 16,
                 }
@@ -286,6 +344,7 @@ def detect_gpu_profile() -> Dict[str, Any]:
                 {
                     "recommended_use_4bit": True,
                     "recommended_gen_batch_size": 8,
+                    "recommended_feature_batch_size": 4,
                     "recommended_train_batch_size": 1,
                     "recommended_grad_accum": 32,
                 }

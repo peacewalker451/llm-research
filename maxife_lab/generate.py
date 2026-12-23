@@ -24,9 +24,10 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 
 from maxife_lab.config import (
+    ProgressReporter,
     append_jsonl,
     detect_gpu_profile,
     ensure_dir,
@@ -46,6 +47,7 @@ DEFAULT_MODEL_NAME = "Qwen/Qwen2.5-3B-Instruct"
 VALID_BACKENDS = ("hf", "vllm")
 VALID_PROMPT_FILTERS = ("all", "has_rule", "pure_rule")
 VALID_DTYPES = ("auto", "bfloat16", "float16", "float32")
+DEFAULT_VLLM_CHUNK_SIZE = 128
 
 
 def _expand_language_args(languages: Sequence[str]) -> List[str]:
@@ -190,6 +192,43 @@ def select_pending_rows(
     return pending
 
 
+def sort_rows_by_prompt_length(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Group similar lengths for HF left padding without changing the input or tie order."""
+    return sorted(rows, key=lambda row: len(row.get("prompt", "")))
+
+
+def iter_batches_with_oom_retry(
+    rows: Sequence[Dict[str, Any]],
+    batch_size: int,
+    generate_batch: Callable[[Sequence[Dict[str, Any]]], List[Dict[str, Any]]],
+    *,
+    oom_error: type[Exception],
+    empty_cache: Callable[[], None],
+) -> Iterator[Tuple[List[Dict[str, Any]], int]]:
+    """Yield successful batches and the current limit. Never advance past a failed batch."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    start = 0
+    while start < len(rows):
+        batch = rows[start : start + batch_size]
+        try:
+            results = generate_batch(batch)
+        except oom_error:
+            if batch_size == 1:
+                raise
+            batch_size = max(1, len(batch) // 2)
+            logger.warning("CUDA OOM on %d prompts. Retrying with batch size %d.", len(batch), batch_size)
+        else:
+            if len(results) != len(batch):
+                raise ValueError("Generation returned an unexpected number of responses.")
+            yield results, batch_size
+            start += len(batch)
+            continue
+        # Leave the exception handler first so its traceback releases the failed tensors.
+        gc.collect()
+        empty_cache()
+
+
 def format_chat_messages(
     prompt: str,
     system_prompt: Optional[str] = None,
@@ -276,7 +315,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--batch-size",
         type=int,
         default=None,
-        help="Generation batch size (default: auto-selected via detect_gpu_profile()).",
+        help="HF generation batch size (default: auto-selected via detect_gpu_profile()).",
+    )
+    parser.add_argument(
+        "--sort-by-length",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Sort pending HF prompts by character length to reduce padding (default: on).",
+    )
+    parser.add_argument(
+        "--vllm-chunk-size",
+        type=int,
+        default=DEFAULT_VLLM_CHUNK_SIZE,
+        help="Prompts submitted to vLLM per resumable JSONL write (default: 128).",
     )
     parser.add_argument(
         "--max-new-tokens",
@@ -357,6 +408,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         args.prompt_filter = "has_rule"
     if args.batch_size is not None and args.batch_size <= 0:
         parser.error("--batch-size must be a positive integer.")
+    if args.vllm_chunk_size <= 0:
+        parser.error("--vllm-chunk-size must be a positive integer.")
     if args.max_samples is not None and args.max_samples < 0:
         parser.error("--max-samples must be non-negative.")
     if args.max_new_tokens <= 0:
@@ -421,7 +474,20 @@ def _load_hf_model_and_tokenizer(
             bnb_4bit_compute_dtype=torch_dtype,
         )
 
-    model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
+    try:
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name, attn_implementation="sdpa", **load_kwargs
+        )
+    except (TypeError, ValueError, ImportError, RuntimeError, AttributeError) as exc:
+        # Only retry attention compatibility failures, never unrelated model loading errors.
+        message = str(exc).lower()
+        attention_terms = (
+            "sdpa", "attn_implementation", "scaled_dot_product_attention", "scaled dot product attention",
+        )
+        if not any(term in message for term in attention_terms):
+            raise
+        logger.warning("SDPA unavailable (%s). Loading with default attention.", exc)
+        model = AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs)
     model_load_time_s = time.perf_counter() - t0
 
     adapter_load_time_s = 0.0
@@ -466,6 +532,64 @@ def _run_hf_generation(
         use_4bit=args.use_4bit,
     )
 
+    gen_kwargs: Dict[str, Any] = {
+        "max_new_tokens": args.max_new_tokens,
+        "do_sample": args.temperature > 0.0,
+        "pad_token_id": tokenizer.pad_token_id,
+    }
+    if args.temperature > 0.0:
+        gen_kwargs["temperature"] = args.temperature
+        gen_kwargs["top_p"] = args.top_p
+    elif hasattr(model, "generation_config") and model.generation_config is not None:
+        model.generation_config.temperature = None
+        model.generation_config.top_p = None
+        model.generation_config.top_k = None
+
+    def generate_batch(batch: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        chat_prompts = [
+            tokenizer.apply_chat_template(
+                format_chat_messages(row["prompt"], args.system_prompt),
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for row in batch
+        ]
+        encoded = tokenizer(chat_prompts, return_tensors="pt", padding=True)
+        encoded = {k: v.to(model.device) for k, v in encoded.items()}
+        prompt_len = encoded["input_ids"].shape[1]
+
+        with torch.inference_mode():
+            output_ids = model.generate(**encoded, **gen_kwargs)
+
+        new_ids = output_ids[:, prompt_len:].tolist()
+        pad_id = tokenizer.pad_token_id
+        eos_id = tokenizer.eos_token_id
+
+        token_counts: List[int] = []
+        for ids_list in new_ids:
+            # Count tokens up to first EOS or excluding trailing pads
+            count = 0
+            for tok in ids_list:
+                if pad_id is not None and tok == pad_id and tok != eos_id:
+                    continue
+                count += 1
+                if eos_id is not None and tok == eos_id:
+                    break
+            token_counts.append(count)
+
+        responses = tokenizer.batch_decode(new_ids, skip_special_tokens=True)
+        return [
+            build_output_record(
+                row,
+                resp.strip(),
+                model_name=args.model_name,
+                adapter_path=args.adapter_path,
+                gen_tokens=tok_cnt,
+            )
+            for row, resp, tok_cnt in zip(batch, responses, token_counts)
+        ]
+
+    cur_batch_size = batch_size
     gen_start = time.perf_counter()
     total_prompts_in_splits = 0
     total_resumed_skipped = 0
@@ -486,6 +610,8 @@ def _run_hf_generation(
         out_path = output_dir / f"{split}.jsonl"
         completed_keys, dropped_corrupt = repair_jsonl_if_corrupted(out_path)
         pending_rows = select_pending_rows(all_rows, completed_keys)
+        if getattr(args, "sort_by_length", True):
+            pending_rows = sort_rows_by_prompt_length(pending_rows)
 
         skipped_count = len(all_rows) - len(pending_rows)
         total_prompts_in_splits += len(all_rows)
@@ -504,68 +630,17 @@ def _run_hf_generation(
             dropped_corrupt,
         )
 
-        for start in range(0, len(pending_rows), batch_size):
-            batch = pending_rows[start : start + batch_size]
-            chat_prompts = [
-                tokenizer.apply_chat_template(
-                    format_chat_messages(row["prompt"], args.system_prompt),
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-                for row in batch
-            ]
-            encoded = tokenizer(chat_prompts, return_tensors="pt", padding=True)
-            encoded = {k: v.to(model.device) for k, v in encoded.items()}
-            prompt_len = encoded["input_ids"].shape[1]
-
-            gen_kwargs: Dict[str, Any] = {
-                "max_new_tokens": args.max_new_tokens,
-                "do_sample": args.temperature > 0.0,
-                "pad_token_id": tokenizer.pad_token_id,
-            }
-            if args.temperature > 0.0:
-                gen_kwargs["temperature"] = args.temperature
-                gen_kwargs["top_p"] = args.top_p
-            elif hasattr(model, "generation_config") and model.generation_config is not None:
-                model.generation_config.temperature = None
-                model.generation_config.top_p = None
-                model.generation_config.top_k = None
-
-            with torch.inference_mode():
-                output_ids = model.generate(**encoded, **gen_kwargs)
-
-            new_ids = output_ids[:, prompt_len:]
-            pad_id = tokenizer.pad_token_id
-            eos_id = tokenizer.eos_token_id
-
-            token_counts: List[int] = []
-            for seq in new_ids:
-                ids_list = seq.tolist()
-                # Count tokens up to first EOS or excluding trailing pads
-                count = 0
-                for tok in ids_list:
-                    if pad_id is not None and tok == pad_id and tok != eos_id:
-                        continue
-                    count += 1
-                    if eos_id is not None and tok == eos_id:
-                        break
-                token_counts.append(count)
-
-            responses = tokenizer.batch_decode(new_ids, skip_special_tokens=True)
-            out_batch = [
-                build_output_record(
-                    row,
-                    resp.strip(),
-                    model_name=args.model_name,
-                    adapter_path=args.adapter_path,
-                    gen_tokens=tok_cnt,
-                )
-                for row, resp, tok_cnt in zip(batch, responses, token_counts)
-            ]
-            append_jsonl(out_path, out_batch)
-
-            split_generated += len(out_batch)
-            split_new_tokens += sum(token_counts)
+        with ProgressReporter(len(pending_rows), f"[{split}]") as progress:
+            for out_batch, cur_batch_size in iter_batches_with_oom_retry(
+                pending_rows, cur_batch_size, generate_batch,
+                oom_error=torch.cuda.OutOfMemoryError,
+                empty_cache=torch.cuda.empty_cache,
+            ):
+                append_jsonl(out_path, out_batch)
+                new_tokens = sum(row["gen_tokens"] for row in out_batch)
+                split_generated += len(out_batch)
+                split_new_tokens += new_tokens
+                progress.update(len(out_batch), tokens=new_tokens, refresh=True)
 
         split_wall = time.perf_counter() - split_t0
         total_generated += split_generated
@@ -575,6 +650,7 @@ def _run_hf_generation(
             "resumed_skipped": skipped_count,
             "dropped_corrupt_lines": dropped_corrupt,
             "generated": split_generated,
+            "final_batch_size": cur_batch_size,
             "new_tokens": split_new_tokens,
             "wall_clock_seconds": round(split_wall, 3),
             "tokens_per_second": round(split_new_tokens / split_wall, 2) if split_wall > 0 else 0.0,
@@ -647,6 +723,7 @@ def _run_vllm_generation(
     from transformers import AutoTokenizer  # type: ignore
     from vllm import LLM, SamplingParams  # type: ignore
 
+    chunk_size = getattr(args, "vllm_chunk_size", DEFAULT_VLLM_CHUNK_SIZE)
     temp_merged_dir: Optional[Path] = None
     model_source = args.model_name
     adapter_load_s = 0.0
@@ -737,37 +814,46 @@ def _run_vllm_generation(
             split_generated = 0
             split_new_tokens = 0
 
-            for start in range(0, len(pending_rows), batch_size):
-                batch = pending_rows[start : start + batch_size]
-                chat_prompts = [
-                    tokenizer.apply_chat_template(
-                        format_chat_messages(row["prompt"], args.system_prompt),
-                        tokenize=False,
-                        add_generation_prompt=True,
-                    )
-                    for row in batch
-                ]
-                outputs = llm.generate(chat_prompts, sampling_params)
-                out_batch: List[Dict[str, Any]] = []
-                for row, req_out in zip(batch, outputs):
-                    if req_out.outputs:
-                        text = req_out.outputs[0].text.strip()
-                        n_tok = len(req_out.outputs[0].token_ids)
-                    else:
-                        text = ""
-                        n_tok = 0
-                    split_new_tokens += n_tok
-                    out_batch.append(
-                        build_output_record(
-                            row,
-                            text,
-                            model_name=args.model_name,
-                            adapter_path=args.adapter_path,
-                            gen_tokens=n_tok,
+            logger.info(
+                "[%s] total=%d, skipped_resumed=%d, pending=%d, chunk_size=%d",
+                split, len(all_rows), skipped_count, len(pending_rows), chunk_size,
+            )
+            with ProgressReporter(len(pending_rows), f"[{split}]") as progress:
+                for start in range(0, len(pending_rows), chunk_size):
+                    batch = pending_rows[start : start + chunk_size]
+                    chat_prompts = [
+                        tokenizer.apply_chat_template(
+                            format_chat_messages(row["prompt"], args.system_prompt),
+                            tokenize=False,
+                            add_generation_prompt=True,
                         )
-                    )
-                append_jsonl(out_path, out_batch)
-                split_generated += len(out_batch)
+                        for row in batch
+                    ]
+                    outputs = llm.generate(chat_prompts, sampling_params, use_tqdm=False)
+                    if len(outputs) != len(batch):
+                        raise ValueError("vLLM returned an unexpected number of responses.")
+                    out_batch: List[Dict[str, Any]] = []
+                    for row, req_out in zip(batch, outputs):
+                        if req_out.outputs:
+                            text = req_out.outputs[0].text.strip()
+                            n_tok = len(req_out.outputs[0].token_ids)
+                        else:
+                            text = ""
+                            n_tok = 0
+                        out_batch.append(
+                            build_output_record(
+                                row,
+                                text,
+                                model_name=args.model_name,
+                                adapter_path=args.adapter_path,
+                                gen_tokens=n_tok,
+                            )
+                        )
+                    append_jsonl(out_path, out_batch)
+                    split_generated += len(out_batch)
+                    new_tokens = sum(row["gen_tokens"] for row in out_batch)
+                    split_new_tokens += new_tokens
+                    progress.update(len(out_batch), tokens=new_tokens, refresh=True)
 
             split_wall = time.perf_counter() - split_t0
             total_generated += split_generated
@@ -793,7 +879,7 @@ def _run_vllm_generation(
             telemetry = _assemble_telemetry(
                 args=args,
                 gpu_profile=gpu_profile,
-                batch_size=batch_size,
+                batch_size=chunk_size,
                 dtype_name=dtype_name,
                 peak_vram_mb=peak_vram_mb,
                 model_load_time_s=model_load_s,
@@ -816,7 +902,7 @@ def _run_vllm_generation(
         telemetry = _assemble_telemetry(
             args=args,
             gpu_profile=gpu_profile,
-            batch_size=batch_size,
+            batch_size=chunk_size,
             dtype_name=dtype_name,
             peak_vram_mb=peak_vram_mb,
             model_load_time_s=model_load_s,
@@ -905,7 +991,7 @@ def run_generation(args: argparse.Namespace) -> Dict[str, Any]:
         gpu_profile["gpu_name"],
         gpu_profile["vram_gb"],
         dtype_name,
-        batch_size,
+        getattr(args, "vllm_chunk_size", DEFAULT_VLLM_CHUNK_SIZE) if args.backend == "vllm" else batch_size,
         len(splits),
     )
 

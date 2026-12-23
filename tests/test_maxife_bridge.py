@@ -7,18 +7,23 @@ Uses Python stdlib ``unittest`` only and tests against the real official
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from maxife_lab import generate, maxife_bridge
-from maxife_lab.config import ALL_11_CATEGORIES, read_jsonl, write_jsonl
+from maxife_lab.config import ALL_11_CATEGORIES, ProgressReporter, detect_gpu_profile, read_jsonl, write_jsonl
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAXIFE_DIR = REPO_ROOT / "third_party" / "MaXIFE"
+HAS_MAXIFE = (MAXIFE_DIR / "instructions.py").is_file()
+SKIP_NO_MAXIFE = unittest.skipUnless(HAS_MAXIFE, "Requires cloned third_party/MaXIFE")
 
 
 def _load_row_by_key(split_name: str, key: int) -> dict:
@@ -30,6 +35,7 @@ def _load_row_by_key(split_name: str, key: int) -> dict:
 
 
 class TestEnsureAndLoadMaXIFE(unittest.TestCase):
+    @SKIP_NO_MAXIFE
     def test_ensure_maxife_repo_succeeds_on_real_repo(self) -> None:
         resolved = maxife_bridge.ensure_maxife_repo(MAXIFE_DIR)
         self.assertEqual(resolved, MAXIFE_DIR.resolve())
@@ -40,6 +46,7 @@ class TestEnsureAndLoadMaXIFE(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 maxife_bridge.ensure_maxife_repo(missing, auto_clone=False)
 
+    @SKIP_NO_MAXIFE
     def test_load_maxife_modules_caches_and_exposes_47_classes(self) -> None:
         m1 = maxife_bridge.load_maxife_modules(MAXIFE_DIR)
         m2 = maxife_bridge.load_maxife_modules(MAXIFE_DIR)
@@ -48,6 +55,7 @@ class TestEnsureAndLoadMaXIFE(unittest.TestCase):
         self.assertEqual(len(m1.prompt_templates), 15)
 
 
+@SKIP_NO_MAXIFE
 class TestRuleOnlyMultilingualScoring(unittest.TestCase):
     def setUp(self) -> None:
         self.evaluator = maxife_bridge.MaXIFEEvaluator(
@@ -240,6 +248,7 @@ class TestJudgeParsingAndModes(unittest.TestCase):
                 self.assertEqual(score, 0.0)
                 self.assertEqual(maxife_bridge.parse_judge_score(raw), 0.0)
 
+    @SKIP_NO_MAXIFE
     def test_local_judge_mode_with_batched_callback(self) -> None:
         model_row = dict(_load_row_by_key("english", 1001), response="A witty technical response.")
         # key 1001 has 3 model constraints: style:technical, tone:humorous, content:jokes
@@ -268,6 +277,7 @@ class TestJudgeParsingAndModes(unittest.TestCase):
         self.assertAlmostEqual(res["instruction_strict_score"], 1.0 / 3.0, places=5)
         self.assertAlmostEqual(res["prompt_strict_accuracy"], 0.0, places=5)
 
+    @SKIP_NO_MAXIFE
     def test_openai_api_mode_requires_env_var(self) -> None:
         model_row = dict(_load_row_by_key("english", 1001), response="Test response.")
         ev = maxife_bridge.MaXIFEEvaluator(
@@ -281,6 +291,7 @@ class TestJudgeParsingAndModes(unittest.TestCase):
                 ev.evaluate_records([model_row], split_name="english")
 
 
+@SKIP_NO_MAXIFE
 class TestDirectoryEvaluationAndAggregations(unittest.TestCase):
     def test_evaluate_directory_outputs_and_macro_averages(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -452,6 +463,127 @@ class TestDirectoryEvaluationAndAggregations(unittest.TestCase):
 
 
 class TestGeneratePurePythonHelpers(unittest.TestCase):
+    def test_gpu_profile_generation_and_training_defaults(self) -> None:
+        torch = mock.Mock()
+        torch.cuda.is_available.return_value = True
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            for name, gb, gen, train, accum in [
+                ("T4", 16, 8, 1, 32), ("L4", 20, 32, 2, 16), ("A100", 38, 64, 4, 8)
+            ]:
+                with self.subTest(name=name):
+                    props = torch.cuda.get_device_properties.return_value
+                    props.name = name
+                    props.total_memory = gb * 1024 ** 3
+                    profile = detect_gpu_profile()
+                    self.assertEqual(profile["recommended_gen_batch_size"], gen)
+                    self.assertEqual(profile["recommended_train_batch_size"], train)
+                    self.assertEqual(profile["recommended_grad_accum"], accum)
+
+    def test_progress_fallback_is_periodic_and_flushes_final_count(self) -> None:
+        stream = io.StringIO()
+        with mock.patch.dict(sys.modules, {"tqdm": None}), redirect_stdout(stream), \
+                mock.patch.object(stream, "flush") as flush, \
+                mock.patch("maxife_lab.config.time.perf_counter", side_effect=[0, 0.1, 2, 2.1]):
+            with ProgressReporter(4, "[english]") as progress:
+                progress.update(1, tokens=20)
+                progress.update(1, tokens=10)
+                progress.update(2, tokens=10)
+            self.assertEqual(flush.call_count, 2)
+        lines = stream.getvalue().splitlines()
+        self.assertIn("[english] 2/4 | 1.00 prompts/s | 15.0 tok/s | ETA 00:02", lines[0])
+        self.assertIn("[english] 4/4", lines[1])
+        self.assertIn("ETA 00:00", lines[1])
+
+    def test_sort_by_length_is_stable_and_preserves_rows(self) -> None:
+        rows = [
+            {"key": 1, "prompt": "long"}, {"key": 2, "prompt": "中文"},
+            {"key": 3}, {"key": 4, "prompt": "hi"}, {"key": 5, "prompt": ""},
+        ]
+        sorted_rows = generate.sort_rows_by_prompt_length(rows)
+        self.assertEqual([r["key"] for r in sorted_rows], [3, 5, 2, 4, 1])
+        self.assertEqual([r["key"] for r in rows], [1, 2, 3, 4, 5])
+        self.assertCountEqual(sorted_rows, rows)
+
+    def test_oom_retries_same_rows_and_keeps_smaller_batches(self) -> None:
+        class FakeCudaOOM(RuntimeError):
+            pass
+
+        rows = [{"key": i} for i in range(11)]
+        attempts = []
+        empty_cache = mock.Mock()
+
+        def generate_batch(batch):
+            attempts.append((batch[0]["key"], len(batch)))
+            if len(batch) > 2:
+                raise FakeCudaOOM
+            return list(batch)
+
+        with self.assertLogs(generate.logger, "WARNING"):
+            batches = list(generate.iter_batches_with_oom_retry(
+                rows, 8, generate_batch, oom_error=FakeCudaOOM, empty_cache=empty_cache
+            ))
+        self.assertEqual(attempts[:3], [(0, 8), (0, 4), (0, 2)])
+        self.assertEqual(empty_cache.call_count, 2)
+        self.assertEqual([row for batch, _ in batches for row in batch], rows)
+        self.assertTrue(all(limit == 2 for _, limit in batches))
+        self.assertEqual(attempts[-1], (10, 1))
+
+        for error in (FakeCudaOOM, ValueError):
+            with self.subTest(error=error), self.assertRaises(error):
+                list(generate.iter_batches_with_oom_retry(
+                    rows[:1], 1, mock.Mock(side_effect=error),
+                    oom_error=FakeCudaOOM, empty_cache=empty_cache,
+                ))
+        self.assertEqual(empty_cache.call_count, 2)
+
+    def test_hf_sdpa_fallback_only_for_unsupported_attention(self) -> None:
+        torch, transformers = mock.Mock(), mock.Mock()
+        load = transformers.AutoModelForCausalLM.from_pretrained
+        kwargs = dict(model_name="mock", adapter_path=None, merge_adapter=False,
+                      dtype_name="float16", use_4bit=False)
+        with mock.patch.dict(sys.modules, {"torch": torch, "transformers": transformers}):
+            load.side_effect = [TypeError("unexpected keyword 'attn_implementation'"), mock.Mock()]
+            with self.assertLogs(generate.logger, "WARNING"):
+                generate._load_hf_model_and_tokenizer(**kwargs)
+            self.assertEqual(load.call_args_list[0].kwargs["attn_implementation"], "sdpa")
+            self.assertNotIn("attn_implementation", load.call_args_list[1].kwargs)
+            load.side_effect = RuntimeError("CUDA out of memory")
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                generate._load_hf_model_and_tokenizer(**kwargs)
+            self.assertEqual(load.call_count, 3)
+
+    @SKIP_NO_MAXIFE
+    def test_vllm_chunks_ignore_hf_batch_size_and_resume_after_each_write(self) -> None:
+        torch, transformers, vllm = mock.Mock(), mock.Mock(), mock.Mock()
+        torch.cuda.is_available.return_value = False
+        request = mock.Mock(outputs=[mock.Mock(text="answer", token_ids=[1, 2])])
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.dict(
+            sys.modules, {"torch": torch, "transformers": transformers, "vllm": vllm, "tqdm": None}
+        ):
+            out = Path(tmpdir) / "english.jsonl"
+            rows = read_jsonl(MAXIFE_DIR / "data/input/english.jsonl")[:260]
+            write_jsonl(out, rows[:1])
+            chunks = []
+
+            def fake_generate(prompts, sampling_params, **kwargs):
+                chunks.append((len(prompts), len(read_jsonl(out))))
+                return [request] * len(prompts)
+
+            vllm.LLM.return_value.generate.side_effect = fake_generate
+            args = generate.parse_args([
+                "--backend", "vllm", "--batch-size", "2", "--output-dir", tmpdir, "--max-samples", "260",
+            ])
+            with redirect_stdout(io.StringIO()) as output:
+                telemetry = generate._run_vllm_generation(
+                    args, ["english"], MAXIFE_DIR, Path(tmpdir),
+                    {"gpu_name": "mock", "vram_gb": 24}, args.batch_size, "float16",
+                )
+            self.assertEqual(chunks, [(128, 1), (128, 129), (3, 257)])
+            self.assertEqual([r["key"] for r in read_jsonl(out)], [r["key"] for r in rows])
+            self.assertEqual(telemetry["total_new_tokens"], 518)
+            self.assertIn("[english] 128/259", output.getvalue())
+            self.assertIn("[english] 259/259", output.getvalue())
+
     def test_cli_defaults_and_overrides(self) -> None:
         args = generate.parse_args(["--output-dir", "/tmp/out_test"])
         self.assertEqual(args.model_name, "Qwen/Qwen2.5-3B-Instruct")
@@ -463,6 +595,8 @@ class TestGeneratePurePythonHelpers(unittest.TestCase):
         self.assertEqual(args.dtype, "auto")
         self.assertEqual(args.seed, 42)
         self.assertEqual(args.prompt_filter, "all")
+        self.assertTrue(args.sort_by_length)
+        self.assertEqual(args.vllm_chunk_size, 128)
         self.assertEqual(len(args.resolved_languages), 6)  # mvp6
 
         custom = generate.parse_args(
@@ -482,6 +616,9 @@ class TestGeneratePurePythonHelpers(unittest.TestCase):
                 "50",
                 "--batch-size",
                 "16",
+                "--no-sort-by-length",
+                "--vllm-chunk-size",
+                "256",
                 "--rule-only-prompts",
                 "--use-4bit",
                 "--seed",
@@ -495,6 +632,10 @@ class TestGeneratePurePythonHelpers(unittest.TestCase):
         self.assertEqual(len(custom.resolved_languages), 8)
         self.assertEqual(custom.max_samples, 50)
         self.assertEqual(custom.batch_size, 16)
+        self.assertFalse(custom.sort_by_length)
+        self.assertEqual(custom.vllm_chunk_size, 256)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            generate.parse_args(["--output-dir", "/tmp/test", "--vllm-chunk-size", "0"])
         self.assertEqual(custom.prompt_filter, "has_rule")
         self.assertTrue(custom.use_4bit)
         self.assertEqual(custom.seed, 99)
@@ -503,6 +644,7 @@ class TestGeneratePurePythonHelpers(unittest.TestCase):
         self.assertIn("--model-name", generate.build_arg_parser().format_help())
         self.assertIn("--judge-mode", maxife_bridge.build_arg_parser().format_help())
 
+    @SKIP_NO_MAXIFE
     def test_prompt_filtering_on_real_maxife_and_mixed_rows(self) -> None:
         en_rows = read_jsonl(MAXIFE_DIR / "data" / "input" / "english.jsonl")
         self.assertEqual(len(generate.filter_prompts(en_rows, "all")), 795)

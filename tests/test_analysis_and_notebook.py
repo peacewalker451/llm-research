@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import ast
+import io
 import json
+import os
 import random
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Dict, List
 
-from maxife_lab import analysis, train_lora
+from maxife_lab import analysis, generate, train_lora
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 NOTEBOOK_PATH = REPO_ROOT / "notebooks" / "Colab_ProPlus_MaXIFE_LoRA_QLSelect.ipynb"
@@ -510,6 +515,120 @@ class TestAnalysisModule(unittest.TestCase):
 
 
 class TestColabNotebook(unittest.TestCase):
+    def _code(self, number: int) -> str:
+        nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+        return next(
+            "".join(cell["source"]) for cell in nb["cells"]
+            if cell["cell_type"] == "code" and cell["id"].startswith(f"cell-{number}-")
+        )
+
+    def test_streaming_forwards_partial_lines_stderr_and_exit_code(self) -> None:
+        func = next(
+            node for node in ast.parse(self._code(1)).body
+            if isinstance(node, ast.FunctionDef) and node.name == "run_streaming"
+        )
+        scope = {"os": os, "sys": sys, "subprocess": subprocess}
+        exec(compile(ast.Module(body=[func], type_ignores=[]), "cell_1", "exec"), scope)
+        with tempfile.TemporaryDirectory() as tmp:
+            # The child only continues when its first progress update has reached the cell.
+            ack = Path(tmp) / "ack"
+
+            class CellOutput(io.StringIO):
+                def flush(self):
+                    if self.getvalue().endswith("\r进度"):
+                        ack.touch()
+
+            child = r"""
+import os, sys, time
+from pathlib import Path
+assert os.environ["PYTHONUNBUFFERED"] == "1" and os.environ["TQDM_DISABLE"] == "0"
+sys.stdout.write("\r进度")
+deadline = time.monotonic() + 5
+while not Path(sys.argv[1]).exists():
+    if time.monotonic() > deadline:
+        sys.exit(8)
+    time.sleep(0.01)
+sys.stderr.write("\r100%\n")
+sys.stdout.write("done")
+sys.exit(7)
+"""
+            with redirect_stdout(CellOutput()) as output, self.assertRaises(subprocess.CalledProcessError) as error:
+                scope["run_streaming"]([sys.executable, "-c", child, str(ack)])
+            self.assertEqual(error.exception.returncode, 7)
+            self.assertEqual(output.getvalue(), "\r进度\r100%\ndone")
+
+    def test_notebook_generates_capped_lora_then_fills_all_before_judging(self) -> None:
+        calls = []
+
+        def record_command(cmd):
+            calls.append(cmd)
+            if cmd[2] == "maxife_lab.maxife_bridge":
+                out_dir = Path(cmd[cmd.index("--output-dir") + 1])
+                (out_dir / "summary.json").write_text("{}", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            root = Path(tmp)
+            scope = dict(
+                DRIVE_WORK_DIR=root, MAXIFE_DIR=root, SELECTIONS_DIR=root / "selections",
+                GPU_PROFILE={"recommended_gen_batch_size": 32}, INSTALL_VLLM=True,
+                run_streaming=record_command, SELECTION_SEEDS=[42], POOL_FILE=root / "pool.jsonl",
+            )
+            exec(self._code(3).replace("MAX_SAMPLES = None", "MAX_SAMPLES = 100"), scope)
+            baseline = generate.parse_args(calls[-2][3:])
+            self.assertEqual(baseline.max_samples, 100)
+            self.assertEqual(baseline.prompt_filter, "has_rule")
+            self.assertIsNone(baseline.adapter_path)
+            self.assertNotEqual(scope["RUNS_DIR"], root / "runs")
+
+            selected = scope["SELECTIONS_DIR"] / "ql_select_b12p5pct_s42"
+            selected.mkdir(parents=True)
+            (selected / "selected_indices.json").touch()
+            target_name = "ql_select_b12p5pct_seed42"
+            target_dir = scope["RUNS_DIR"] / target_name
+            adapter = target_dir / "final_adapter"
+            adapter.mkdir(parents=True)
+            (adapter / "adapter_config.json").touch()
+            exec(self._code(6), scope)
+            lora = generate.parse_args(calls[-2][3:])
+            self.assertEqual(lora.backend, "vllm")
+            self.assertEqual(lora.adapter_path, str(adapter))
+            self.assertTrue(lora.merge_adapter)
+            self.assertEqual(lora.prompt_filter, "has_rule")
+            self.assertEqual(lora.max_samples, 100)
+            self.assertEqual(lora.max_new_tokens, 768)
+
+            (target_dir / "preds/gen_telemetry.json").write_text('{"seed": 7}', encoding="utf-8")
+            judge_cell = self._code(8).replace("RUN_LOCAL_JUDGE = False", "RUN_LOCAL_JUDGE = True")
+            exec(judge_cell.replace("TARGET_RUN_NAME = BASELINE_RUN_NAME", f"TARGET_RUN_NAME = {target_name!r}"), scope)
+            self.assertEqual(calls[-2][2], "maxife_lab.generate")
+            fill = generate.parse_args(calls[-2][3:])
+            self.assertEqual(fill.output_dir, lora.output_dir)
+            self.assertEqual(fill.adapter_path, lora.adapter_path)
+            self.assertTrue(fill.merge_adapter)
+            self.assertEqual(fill.seed, 7)
+            self.assertEqual(json.loads((target_dir / "eval/gen_telemetry.json").read_text()), {"seed": 7})
+            self.assertIsNone(fill.max_samples)
+            self.assertEqual(fill.prompt_filter, "all")
+            self.assertEqual(calls[-1][2], "maxife_lab.maxife_bridge")
+            self.assertIn("local_judge", calls[-1])
+
+    def test_notebook_vllm_import_failure_falls_back_to_hf(self) -> None:
+        def unavailable(cmd):
+            self.assertEqual(cmd[1], "-c")
+            raise subprocess.CalledProcessError(1, cmd)
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as output:
+            scope = dict(
+                DRIVE_WORK_DIR=Path(tmp), MAXIFE_DIR=Path(tmp), GPU_PROFILE={"recommended_gen_batch_size": 32},
+                INSTALL_VLLM=True, run_streaming=unavailable,
+            )
+            exec(self._code(3).split("summary_file =")[0], scope)
+            args = generate.parse_args(scope["generation_command"](Path(tmp), 42)[3:])
+            self.assertEqual(args.backend, "hf")
+            self.assertEqual(args.batch_size, 32)
+            self.assertIsNone(args.max_samples)
+            self.assertIn("自动回退", output.getvalue())
+
     def test_notebook_structure_and_ast_compilation(self) -> None:
         self.assertTrue(NOTEBOOK_PATH.is_file(), f"Notebook missing: {NOTEBOOK_PATH}")
         nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
@@ -531,21 +650,24 @@ class TestColabNotebook(unittest.TestCase):
             full_text_parts.append(text)
 
             if cell.get("cell_type") == "code":
-                lines = text.splitlines()
-                if lines and lines[0].lstrip().startswith("%%"):
-                    continue
-                cleaned_lines = [
-                    "" if line.lstrip().startswith(("%", "!")) else line
-                    for line in lines
-                ]
-                cleaned_source = "\n".join(cleaned_lines)
+                self.assertNotIn("subprocess.run(", text)
                 try:
-                    ast.parse(cleaned_source, filename=f"notebook_cell_{idx}")
+                    tree = ast.parse(text, filename=f"notebook_cell_{idx}")
+                    compile(tree, f"notebook_cell_{idx}", "exec")
                 except SyntaxError as exc:
                     self.fail(f"SyntaxError in notebook code cell {idx} ({cell.get('id')}): {exc}")
 
         combined = "\n".join(full_text_parts)
         for required_token in (
+            "def run_streaming(cmd)",
+            "subprocess.Popen(",
+            'SYNC_MODE = "github"',
+            'GITHUB_REPO_URL = "https://github.com/peacewalker451/llm-research.git"',
+            "INSTALL_VLLM = False",
+            'GEN_BACKEND = "vllm" if INSTALL_VLLM else "hf"',
+            'PROMPT_FILTER = "has_rule"',
+            "MAX_NEW_TOKENS = 768",
+            "MAX_SAMPLES = None",
             "detect_gpu_profile",
             "requirements_colab.txt",
             "OPPO-Mente-Lab/MaXIFE",

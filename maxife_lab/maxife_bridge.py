@@ -39,6 +39,7 @@ from maxife_lab.config import (
     ALL_CROSS_LINGUAL_SPLITS,
     MAXIFE_LANGUAGES,
     MODEL_PREFIXES,
+    ProgressReporter,
     append_jsonl,
     detect_gpu_profile,
     ensure_dir,
@@ -482,6 +483,26 @@ def _macro_average_splits(
     }
 
 
+def _progress_rows(
+    rows: Sequence[Dict[str, Any]], desc: str, unit: str = "prompts"
+) -> Iterable[Dict[str, Any]]:
+    """Advance after scoring each row, throttling fast rule checks."""
+    with ProgressReporter(len(rows), desc, unit) as progress:
+        for row in rows:
+            yield row
+            progress.update()
+
+
+def _local_judge_batches(
+    tasks: Sequence[Dict[str, str]], batch_size: int
+) -> Iterable[Sequence[Dict[str, str]]]:
+    with ProgressReporter(len(tasks), "[local_judge]", "constraints") as progress:
+        for start in range(0, len(tasks), batch_size):
+            batch = tasks[start : start + batch_size]
+            yield batch
+            progress.update(len(batch), refresh=True)
+
+
 class MaXIFEEvaluator:
     """Official MaXIFE evaluator wrapper with rule-only, local-judge, and OpenAI v1+ modes."""
 
@@ -649,8 +670,7 @@ class MaXIFEEvaluator:
         tokenizer, model = self._ensure_hf_judge()
         outputs_all: List[str] = []
 
-        for start in range(0, len(tasks), self.judge_batch_size):
-            batch = tasks[start : start + self.judge_batch_size]
+        for batch in _local_judge_batches(tasks, self.judge_batch_size):
             formatted = [
                 tokenizer.apply_chat_template(
                     [
@@ -703,19 +723,22 @@ class MaXIFEEvaluator:
             temperature=0.0,
             max_tokens=self.judge_max_new_tokens,
         )
-        prompts = [
-            tokenizer.apply_chat_template(
-                [
-                    {"role": "system", "content": item["system_prompt"]},
-                    {"role": "user", "content": item["user_prompt"]},
-                ],
-                tokenize=False,
-                add_generation_prompt=True,
-            )
-            for item in tasks
-        ]
-        results = llm.generate(prompts, sampling_params)
-        return [res.outputs[0].text.strip() if res.outputs else "" for res in results]
+        outputs: List[str] = []
+        for batch in _local_judge_batches(tasks, 128):
+            prompts = [
+                tokenizer.apply_chat_template(
+                    [
+                        {"role": "system", "content": item["system_prompt"]},
+                        {"role": "user", "content": item["user_prompt"]},
+                    ],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                for item in batch
+            ]
+            results = llm.generate(prompts, sampling_params, use_tqdm=False)
+            outputs.extend(res.outputs[0].text.strip() if res.outputs else "" for res in results)
+        return outputs
 
     def _ensure_openai_client(self) -> Any:
         if self._openai_client is not None:
@@ -748,7 +771,7 @@ class MaXIFEEvaluator:
         client = self._ensure_openai_client()
         outputs: List[Tuple[str, Optional[str]]] = []
 
-        for item in tasks:
+        for item in _progress_rows(tasks, "[openai_api]", "constraints"):
             last_err: Optional[str] = None
             raw_text = ""
             for attempt in range(self.api_max_retries):
@@ -832,7 +855,8 @@ class MaXIFEEvaluator:
             "num_judge_parse_warnings": 0,
         }
 
-        for row_idx, row in enumerate(rows):
+        scored_rows = _progress_rows(rows, f"[{split_name}] rules") if len(rows) > 1 else rows
+        for row_idx, row in enumerate(scored_rows):
             key = row.get("key", row_idx)
             language = str(row.get("language") or default_lang_code)
             raw_response = row.get("response")
