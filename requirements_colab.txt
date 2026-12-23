@@ -1,0 +1,24 @@
+# Google Colab Pro+ dependencies for MaXIFE + LoRA + QL-Select
+# Note: Do NOT pin `torch` here -- Colab Pro+ already ships CUDA-matched PyTorch.
+
+# Core Hugging Face & PEFT stack (TRL-free, stable on Colab Pro+ L4 / A100)
+transformers>=4.46.0,<5.0.0
+peft>=0.13.0
+accelerate>=1.0.0
+datasets>=3.0.0
+bitsandbytes>=0.44.0
+safetensors>=0.4.5
+sentencepiece>=0.2.0
+huggingface_hub>=0.25.0
+
+# MaXIFE evaluation & API / local-judge utilities
+openai>=1.50.0
+tqdm>=4.66.0
+pandas>=2.2.0
+openpyxl>=3.1.0
+requests>=2.32.0
+tenacity>=8.4.0
+backoff>=2.2.0
+
+# Optional: fast batched inference on L4 / A100 (uncomment if desired; check CUDA wheel match)
+# vllm>=0.6.3

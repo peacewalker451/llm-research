@@ -1,0 +1,33 @@
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Cloned third-party benchmark (auto-cloned cleanly in Colab Cell 2)
+third_party/MaXIFE/
+
+# Local & Colab experiment artifacts, caches, and weights
+colab_work_maxife/
+runs/
+features/
+selections/
+hf_cache/
+data/
+*.npz
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.zip
+
+# Secrets & local configs (never commit!)
+.env
+.env.*
+api_config*.txt
+*secret*
+*token*
+
+# Personal local chat archive (kept local so public repos stay clean)
+agent_conversation_log.md

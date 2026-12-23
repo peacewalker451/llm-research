@@ -1,0 +1,134 @@
+[
+  {
+    "seed": 1,
+    "epochs": 80,
+    "train_size": 160,
+    "test_size": 32,
+    "linear": {
+      "train": {
+        "answer_accuracy": 0.6187499761581421,
+        "answer_nll": 0.6862667798995972,
+        "route_accuracy": 1.0,
+        "route_entropy": 0.2010679692029953,
+        "mean_max_route_probability": 0.9501034021377563,
+        "mean_answer_probability": 0.511310338973999
+      },
+      "held_out_compositions": {
+        "answer_accuracy": 0.5,
+        "answer_nll": 0.6906857490539551,
+        "route_accuracy": 0.0,
+        "route_entropy": 0.0010755022522062063,
+        "mean_max_route_probability": 0.9998881816864014,
+        "mean_answer_probability": 0.5100107192993164
+      },
+      "seconds": 1.969986952841282
+    },
+    "quasi_linear": {
+      "train": {
+        "answer_accuracy": 0.637499988079071,
+        "answer_nll": 0.6851600408554077,
+        "route_accuracy": 1.0,
+        "route_entropy": 0.08974852412939072,
+        "mean_max_route_probability": 0.9819225072860718,
+        "mean_answer_probability": 0.5169720649719238
+      },
+      "held_out_compositions": {
+        "answer_accuracy": 0.5,
+        "answer_nll": 0.6911227107048035,
+        "route_accuracy": 0.0,
+        "route_entropy": 6.408639455912635e-05,
+        "mean_max_route_probability": 0.9999948740005493,
+        "mean_answer_probability": 0.5211313962936401
+      },
+      "seconds": 2.449672684073448
+    }
+  },
+  {
+    "seed": 7,
+    "epochs": 80,
+    "train_size": 160,
+    "test_size": 32,
+    "linear": {
+      "train": {
+        "answer_accuracy": 0.574999988079071,
+        "answer_nll": 0.6858050227165222,
+        "route_accuracy": 1.0,
+        "route_entropy": 0.20684337615966797,
+        "mean_max_route_probability": 0.9482566714286804,
+        "mean_answer_probability": 0.5120497941970825
+      },
+      "held_out_compositions": {
+        "answer_accuracy": 0.53125,
+        "answer_nll": 0.6895038485527039,
+        "route_accuracy": 0.0,
+        "route_entropy": 0.0013019971083849669,
+        "mean_max_route_probability": 0.9998611211776733,
+        "mean_answer_probability": 0.5183294415473938
+      },
+      "seconds": 1.8370141410268843
+    },
+    "quasi_linear": {
+      "train": {
+        "answer_accuracy": 0.5874999761581421,
+        "answer_nll": 0.6849052906036377,
+        "route_accuracy": 1.0,
+        "route_entropy": 0.09412068128585815,
+        "mean_max_route_probability": 0.9808772802352905,
+        "mean_answer_probability": 0.5171520113945007
+      },
+      "held_out_compositions": {
+        "answer_accuracy": 0.5,
+        "answer_nll": 0.6916100382804871,
+        "route_accuracy": 0.0,
+        "route_entropy": 7.141815876821056e-05,
+        "mean_max_route_probability": 0.9999942779541016,
+        "mean_answer_probability": 0.5229532122612
+      },
+      "seconds": 2.065625130897388
+    }
+  },
+  {
+    "seed": 21,
+    "epochs": 80,
+    "train_size": 160,
+    "test_size": 32,
+    "linear": {
+      "train": {
+        "answer_accuracy": 0.5874999761581421,
+        "answer_nll": 0.6859277486801147,
+        "route_accuracy": 1.0,
+        "route_entropy": 0.22103014588356018,
+        "mean_max_route_probability": 0.9432476758956909,
+        "mean_answer_probability": 0.511132001876831
+      },
+      "held_out_compositions": {
+        "answer_accuracy": 0.53125,
+        "answer_nll": 0.689654529094696,
+        "route_accuracy": 0.0,
+        "route_entropy": 0.0014248429797589779,
+        "mean_max_route_probability": 0.9998480677604675,
+        "mean_answer_probability": 0.5201953649520874
+      },
+      "seconds": 2.1950415920000523
+    },
+    "quasi_linear": {
+      "train": {
+        "answer_accuracy": 0.637499988079071,
+        "answer_nll": 0.6855241656303406,
+        "route_accuracy": 1.0,
+        "route_entropy": 0.0907789096236229,
+        "mean_max_route_probability": 0.9816387295722961,
+        "mean_answer_probability": 0.5158799886703491
+      },
+      "held_out_compositions": {
+        "answer_accuracy": 0.5,
+        "answer_nll": 0.6911447644233704,
+        "route_accuracy": 0.0,
+        "route_entropy": 6.47279157419689e-05,
+        "mean_max_route_probability": 0.9999947547912598,
+        "mean_answer_probability": 0.5173028707504272
+      },
+      "seconds": 2.0375860689673573
+    }
+  }
+]

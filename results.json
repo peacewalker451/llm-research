@@ -1,0 +1,46 @@
+{
+  "seed": 7,
+  "epochs": 800,
+  "train_size": 1600,
+  "test_size": 320,
+  "linear": {
+    "in_distribution": {
+      "accuracy": 0.879375,
+      "nll": 0.4135478929751025,
+      "ece": 0.09058376082515035,
+      "mean_max_probability": 0.7887912391748497
+    },
+    "held_out_compositions": {
+      "accuracy": 0.0625,
+      "nll": 2.5164649482332972,
+      "ece": 0.6943385331476116,
+      "mean_max_probability": 0.7568385331476116
+    },
+    "seconds": 0.32763931690715253
+  },
+  "quasi_linear": {
+    "in_distribution": {
+      "accuracy": 0.881875,
+      "nll": 0.3994518079418279,
+      "ece": 0.08310038732530534,
+      "mean_max_probability": 0.7987746126746947
+    },
+    "held_out_compositions": {
+      "accuracy": 0.06875,
+      "nll": 2.571842446890892,
+      "ece": 0.6939971699101092,
+      "mean_max_probability": 0.7627471699101092
+    },
+    "seconds": 6.143675581086427,
+    "held_out_combinations": [
+      [
+        2,
+        1
+      ],
+      [
+        3,
+        2
+      ]
+    ]
+  }
+}
