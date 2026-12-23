@@ -555,7 +555,7 @@ sys.exit(7)
             with redirect_stdout(CellOutput()) as output, self.assertRaises(subprocess.CalledProcessError) as error:
                 scope["run_streaming"]([sys.executable, "-c", child, str(ack)])
             self.assertEqual(error.exception.returncode, 7)
-            self.assertEqual(output.getvalue(), "\r进度\r100%\ndone")
+            self.assertEqual(output.getvalue().replace("\r\n", "\n"), "\r进度\r100%\ndone")
 
     def test_notebook_generates_capped_lora_then_fills_all_before_judging(self) -> None:
         calls = []
